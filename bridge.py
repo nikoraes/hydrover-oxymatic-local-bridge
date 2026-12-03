@@ -53,6 +53,7 @@ printed table is offset by one from WINTER onwards:
 
 import os
 import json
+import signal
 import socket
 import ssl
 import threading
@@ -242,6 +243,35 @@ last_published = {}
 # "last updated" stays honest (the controller is read every ~32 s).
 REFRESH_SECONDS = int(os.environ.get("REFRESH_SECONDS", "300"))
 _settings_last_force = 0.0
+
+# --------------------------------------------------------------------------
+# Liveness / resilience
+#
+# The bridge used to die silently on the MQTT side: if paho's network thread
+# raised inside a callback it never came back, is_connected() stayed False and
+# every publish was skipped without a single log line. The HTTP side kept
+# answering the controller, so the pod looked healthy in `kubectl logs` while
+# Home Assistant showed days-old values and every command landed on the broker
+# with no subscriber. Everything below exists to make that impossible to miss
+# and self-healing:
+#
+#   * every publish goes through mqtt_ok(), which logs the dropped message;
+#   * a watchdog thread notices a dead link or dead thread and rebuilds it;
+#   * an availability topic + last will make HA say "unavailable" instead of
+#     pretending the last value is current;
+#   * /healthz lets Kubernetes restart the pod when even that fails.
+# --------------------------------------------------------------------------
+AVAILABILITY_TOPIC = f"{DEVICE_ID}/bridge/availability"
+WATCHDOG_SECONDS = int(os.environ.get("MQTT_WATCHDOG_SECONDS", "30"))
+UPLINK_STALE_SECONDS = int(os.environ.get("UPLINK_STALE_SECONDS", "180"))
+RECONNECT_GRACE_TICKS = int(os.environ.get("RECONNECT_GRACE_TICKS", "2"))
+REBUILD_AFTER_TICKS = int(os.environ.get("REBUILD_AFTER_TICKS", "20"))
+
+last_uplink = 0.0           # monotonic time of the last request from the controller
+_watchdog_ticks_down = 0
+_mqtt_down_since = None
+_last_drop_log = 0.0
+_last_uplink_warning = 0.0
 
 # --------------------------------------------------------------------------
 # Write path: a document shaped like the cloud's GetDeviceData can be handed to
@@ -483,6 +513,9 @@ def build_discovery_payload(sensor_key, name, unit=None, device_class=None,
         "state_topic": state_topic,
         "unique_id": f"{DEVICE_ID}_{sensor_key}",
         "device": device_info,
+        "availability_topic": AVAILABILITY_TOPIC,
+        "payload_available": "online",
+        "payload_not_available": "offline",
     }
 
     if unit:
@@ -570,6 +603,9 @@ def publish_discovery_configs(client):
             "options": options,
             "icon": icon,
             "device": device_info,
+            "availability_topic": AVAILABILITY_TOPIC,
+            "payload_available": "online",
+            "payload_not_available": "offline",
         }
         client.publish(f"homeassistant/select/{DEVICE_ID}/{key}/config",
                        json.dumps(payload), retain=True)
@@ -706,6 +742,18 @@ def publish_write_state(client, force=False):
 
 
 def on_mqtt_message(client, userdata, msg):
+    """Never let a command handler raise into paho's network thread.
+
+    An exception here kills the loop thread, which used to leave the bridge
+    receiving telemetry while publishing nothing at all.
+    """
+    try:
+        _handle_mqtt_message(client, msg)
+    except Exception as e:
+        logger.error("MQTT command handling failed for %s: %s", msg.topic, e)
+
+
+def _handle_mqtt_message(client, msg):
     """Turn an HA command into a queued edition for the controller."""
     topic = msg.topic
     try:
@@ -783,10 +831,159 @@ def publish_settings_state(client, force=False):
 # MQTT
 # --------------------------------------------------------------------------
 
+def _thread_alive(client):
+    """True when paho's network thread exists and is running.
+
+    `is_connected()` alone is not enough: `loop_stop()` (and a thread that died
+    without an orderly disconnect) leaves the client reporting "connected" while
+    nothing drains the socket. That is precisely the 2026-12-03 state — publishes
+    were accepted and buffered forever, so the bridge looked healthy.
+    """
+    thread = getattr(client, "_thread", None) if client is not None else None
+    try:
+        return bool(thread is not None and thread.is_alive())
+    except Exception:
+        return False
+
+
+def mqtt_connected():
+    """True when the MQTT session is up *and* something is pumping it."""
+    if not mqtt_client:
+        return False
+    try:
+        return bool(mqtt_client.is_connected()) and _thread_alive(mqtt_client)
+    except Exception:
+        return False
+
+
+def _log_drop():
+    """Say, once a minute, that a publish was dropped because MQTT is down."""
+    global _last_drop_log
+    now = time.monotonic()
+    if now - _last_drop_log < 60:
+        return
+    _last_drop_log = now
+    down = "" if _mqtt_down_since is None else f" for {int(now - _mqtt_down_since)}s"
+    logger.warning("MQTT link down%s — dropping message; the watchdog is reconnecting", down)
+
+
+def mqtt_ok():
+    """Gate a publish. Logs instead of vanishing when the link is down."""
+    if mqtt_connected():
+        return True
+    _log_drop()
+    return False
+
+
+def uplink_age():
+    """Seconds since the controller last said anything, or None if never."""
+    if not last_uplink:
+        return None
+    return max(0.0, time.monotonic() - last_uplink)
+
+
+def watchdog_tick():
+    """One pass of the MQTT watchdog; returns what it did (for the tests).
+
+    paho reconnects on its own while its network thread is alive, with a 1-30 s
+    backoff, so a live-but-disconnected client only needs watching. The fatal
+    case is a *dead* thread — exactly what happens when a callback raises — and
+    that is never recovered by paho itself: the client is rebuilt from scratch.
+    A thread that is alive but still disconnected after REBUILD_AFTER_TICKS is
+    treated as wedged and rebuilt too.
+    """
+    global _watchdog_ticks_down, _mqtt_down_since, _last_uplink_warning
+
+    if mqtt_connected():
+        if _mqtt_down_since is not None:
+            logger.info("MQTT link restored after %ds", int(time.monotonic() - _mqtt_down_since))
+        _mqtt_down_since = None
+        _watchdog_ticks_down = 0
+    else:
+        now = time.monotonic()
+        if _mqtt_down_since is None:
+            _mqtt_down_since = now
+            logger.warning("MQTT link is down — watchdog watching (paho retries on its own)")
+        _watchdog_ticks_down += 1
+        client = mqtt_client
+        alive = _thread_alive(client)
+        try:
+            if client is None or not alive:
+                logger.error("MQTT network thread is not running (down %ds) — rebuilding the client",
+                             int(now - _mqtt_down_since))
+                start_mqtt()
+            elif _watchdog_ticks_down == RECONNECT_GRACE_TICKS:
+                logger.warning("MQTT still down after %d ticks (%ds) — letting paho back off, "
+                               "rebuilding at %d ticks",
+                               _watchdog_ticks_down, int(now - _mqtt_down_since), REBUILD_AFTER_TICKS)
+            elif _watchdog_ticks_down >= REBUILD_AFTER_TICKS:
+                logger.error("MQTT down for %ds with a live loop thread — rebuilding the client",
+                             int(now - _mqtt_down_since))
+                start_mqtt()
+        except Exception as e:  # never let the watchdog die itself
+            logger.error("MQTT watchdog could not recover the link: %s", e)
+
+    age = uplink_age()
+    if age is not None and age > UPLINK_STALE_SECONDS:
+        now = time.monotonic()
+        if now - _last_uplink_warning >= 300:
+            _last_uplink_warning = now
+            logger.warning("Controller silent for %ds (uplink stale) — is it powered/on Wi-Fi?",
+                           int(age))
+        return "mqtt-ok,uplink-stale" if mqtt_connected() else "mqtt-down,uplink-stale"
+    return "ok" if mqtt_connected() else "mqtt-down"
+
+
+def watchdog_loop():
+    """Run watchdog_tick() forever, one pass per WATCHDOG_SECONDS."""
+    while True:
+        time.sleep(WATCHDOG_SECONDS)
+        try:
+            watchdog_tick()
+        except Exception as e:  # issue 1: the watchdog itself must never die
+            logger.error("MQTT watchdog tick failed: %s", e)
+
+
+def health_status(require="mqtt"):
+    """HTTP status + body for /healthz.
+
+    `require=mqtt` is a liveness question: a bridge that cannot publish is
+    useless, so the pod should be restarted. `require=uplink` is readiness: the
+    controller may simply be off the network, which is not a reason to kill the
+    bridge.
+    """
+    age = uplink_age()
+    body = {
+        "mqtt": mqtt_connected(),
+        "mqtt_down_s": None if _mqtt_down_since is None else int(time.monotonic() - _mqtt_down_since),
+        "uplink_age_s": None if age is None else int(age),
+        "controller_silent": age is None or age > UPLINK_STALE_SECONDS,
+    }
+    if require == "uplink":
+        ok = body["mqtt"] and not body["controller_silent"]
+    else:
+        ok = body["mqtt"]
+    body["ok"] = ok
+    body["require"] = require
+    return (200 if ok else 503), body
+
+
+def on_mqtt_disconnect(client, userdata, flags, rc, properties=None):
+    """Log the disconnect. paho reconnects by itself while the loop is alive."""
+    logger.warning("Disconnected from MQTT broker (rc=%s); paho will reconnect if it can", rc)
+
+
 def on_mqtt_connect(client, userdata, flags, rc, properties=None):
     """Callback for MQTT broker connection."""
-    if rc == 0:
-        logger.info("Connected to Mosquitto MQTT broker at %s:%d", MQTT_HOST, MQTT_PORT)
+    if rc != 0:
+        logger.error("Failed to connect to MQTT broker, return code %s", rc)
+        return
+    logger.info("Connected to Mosquitto MQTT broker at %s:%d", MQTT_HOST, MQTT_PORT)
+    # Availability first: HA drops an entity to "unavailable" on the payload and
+    # flips it back only on "online", so announcing it before the discovery
+    # configs avoids a permanently-unavailable entity after a fresh start.
+    try:
+        client.publish(AVAILABILITY_TOPIC, "online", qos=1, retain=True)
         publish_discovery_configs(client)
         publish_write_state(client, force=True)
         for topic in STATE_TOPICS.values():
@@ -797,8 +994,10 @@ def on_mqtt_connect(client, userdata, flags, rc, properties=None):
         with state_lock:
             publish_settings_state(client, force=True)
             publish_readings(client)
-    else:
-        logger.error("Failed to connect to MQTT broker, return code %s", rc)
+    except Exception as e:
+        # A raise in here kills paho's network thread and used to take the whole
+        # MQTT side down silently. Log it and let the watchdog rebuild instead.
+        logger.error("on_connect handling failed (watchdog will retry): %s", e)
 
 
 # --------------------------------------------------------------------------
@@ -818,12 +1017,20 @@ class OxymaticRequestHandler(BaseHTTPRequestHandler):
     """Handles HTTP/1.0 and HTTP/1.1 requests from the Oxymatic controller."""
 
     protocol_version = "HTTP/1.0"
+    # A client that opens a socket and stalls must not wedge the single-threaded
+    # server: without this the whole uplink waits on that one connection.
+    timeout = 30
 
     def log_message(self, format, *args):
         logger.debug("%s - - [%s] %s", self.client_address[0], self.log_date_time_string(), format % args)
 
     def _tap(self, method):
         """Log the raw request before any handling decides what to do with it."""
+        global last_uplink
+        # /healthz is our own probe, not the controller: counting it would make a
+        # readiness probe look like the ESP reporting in.
+        if not self.path.startswith("/healthz"):
+            last_uplink = time.monotonic()
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
@@ -885,9 +1092,21 @@ class OxymaticRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._tap("GET")
+        parsed_url = urllib.parse.urlparse(self.path)
+        if parsed_url.path == "/healthz":
+            query_params = urllib.parse.parse_qs(parsed_url.query)
+            require = (query_params.get("require") or ["mqtt"])[0]
+            status, body = health_status(require)
+            payload = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if self._forced_401():
             return
-        parsed_url = urllib.parse.urlparse(self.path)
         query_params = urllib.parse.parse_qs(parsed_url.query)
 
         endpoint = parsed_url.path
@@ -974,7 +1193,7 @@ class OxymaticRequestHandler(BaseHTTPRequestHandler):
             if "IsPump" in data:
                 readings["is_pump"] = data["IsPump"]
 
-            if mqtt_client and mqtt_client.is_connected():
+            if mqtt_ok():
                 publish_readings(mqtt_client)
 
     def _apply_settings(self, data):
@@ -1003,7 +1222,7 @@ class OxymaticRequestHandler(BaseHTTPRequestHandler):
                     settings.get("TempMin"), settings.get("TempMax"), settings.get("TimePump"),
                 )
 
-            if mqtt_client and mqtt_client.is_connected():
+            if mqtt_ok():
                 mqtt_client.publish(STATE_TOPICS["settings"],
                                     json.dumps(dict(settings)), retain=True)
                 publish_settings_state(mqtt_client, force=changed)
@@ -1053,12 +1272,12 @@ class OxymaticRequestHandler(BaseHTTPRequestHandler):
                 pending_edition = 0.0
                 asserted["program"] = served.get("Program")
                 asserted["mode"] = mode_from_flags(served) or asserted["mode"]
-                if mqtt_client and mqtt_client.is_connected():
+                if mqtt_ok():
                     mqtt_client.publish(STATE_TOPICS["document"],
                                         json.dumps(served), retain=True)
                 desired_program = None
                 desired_mode = None
-                if mqtt_client and mqtt_client.is_connected():
+                if mqtt_ok():
                     publish_write_state(mqtt_client, force=True)
                 return
         payload = devicedata_payload()
@@ -1086,38 +1305,76 @@ class OxymaticRequestHandler(BaseHTTPRequestHandler):
 
 
 def start_mqtt():
-    """Initialize and run the MQTT client loop."""
+    """Initialize and run the MQTT client loop.
+
+    Safe to call again: the watchdog uses it to rebuild the client after its
+    network thread has died. The previous client is retired first so two of them
+    never compete for the same client id.
+    """
     global mqtt_client
+    previous, mqtt_client = mqtt_client, None
+    if previous is not None:
+        try:
+            previous.publish(AVAILABILITY_TOPIC, "offline", qos=1, retain=True)
+        except Exception:
+            pass
+        try:
+            previous.loop_stop()
+            previous.disconnect()
+        except Exception:
+            pass
+
     # Container PIDs are always 1, so include the hostname: without it a
     # rolling update makes the old and new pod fight over the same client id
     # and both reconnect in a loop.
-    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
-                              client_id=f"oxymatic_bridge_{socket.gethostname()}")
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                         client_id=f"oxymatic_bridge_{socket.gethostname()}",
+                         reconnect_on_failure=True)
 
     if MQTT_USERNAME and MQTT_PASSWORD:
-        mqtt_client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
 
     if MQTT_TLS:
-        mqtt_client.tls_set(cert_reqs=ssl.CERT_NONE)
-        mqtt_client.tls_insecure_set(True)
+        client.tls_set(cert_reqs=ssl.CERT_NONE)
+        client.tls_insecure_set(True)
 
-    mqtt_client.on_connect = on_mqtt_connect
-    mqtt_client.on_message = on_mqtt_message
+    # Last will: if this process dies without disconnecting, the broker itself
+    # tells Home Assistant the bridge is gone instead of HA serving whatever was
+    # published last as if it were current.
+    client.will_set(AVAILABILITY_TOPIC, "offline", qos=1, retain=True)
+    client.reconnect_delay_set(min_delay=1, max_delay=30)
+    client.on_connect = on_mqtt_connect
+    client.on_disconnect = on_mqtt_disconnect
+    client.on_message = on_mqtt_message
 
     logger.info("Connecting to MQTT broker %s:%d...", MQTT_HOST, MQTT_PORT)
     try:
-        mqtt_client.connect(MQTT_HOST, MQTT_PORT, 60)
-        mqtt_client.loop_start()
+        # connect_async + loop_start, not connect(): the broker may simply not be
+        # reachable yet (a node reboot starts both pods within a second), and a
+        # failed blocking connect() left the bridge alive but never connected.
+        client.connect_async(MQTT_HOST, MQTT_PORT, 60)
+        client.loop_start()
     except Exception as e:
         logger.error("Failed to initiate MQTT connection: %s", e)
+    mqtt_client = client
+
+
+def _sigterm(signum, frame):
+    """Turn SIGTERM into an orderly shutdown so the availability topic is cleared."""
+    raise KeyboardInterrupt
 
 
 def main():
     logger.info("Starting Hydrover Oxymatic Local Bridge on port %d...", LISTEN_PORT)
     generate_self_signed_cert_if_needed(CERT_FILE, KEY_FILE)
 
-    # Start MQTT client
+    # Start MQTT client, then the thread that keeps it alive
     start_mqtt()
+    threading.Thread(target=watchdog_loop, name="mqtt-watchdog", daemon=True).start()
+    try:
+        signal.signal(signal.SIGTERM, _sigterm)
+    except (ValueError, OSError):  # not the main thread (tests)
+        pass
 
     # Create HTTPS Server
     server = HTTPServer(("0.0.0.0", LISTEN_PORT), OxymaticRequestHandler)
@@ -1134,6 +1391,10 @@ def main():
     finally:
         server.server_close()
         if mqtt_client:
+            try:
+                mqtt_client.publish(AVAILABILITY_TOPIC, "offline", qos=1, retain=True)
+            except Exception:
+                pass
             mqtt_client.loop_stop()
             mqtt_client.disconnect()
 

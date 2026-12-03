@@ -258,6 +258,9 @@ until then the document mirror covers program/mode (not the pH/temp setpoints).
 
 ### When a write "does nothing"
 
+0. First make sure the bridge itself is still publishing — a dead MQTT session looks
+   exactly like this, with the log still showing the controller's uplink. See
+   [Liveness](#liveness-and-a-silent-mqtt-death): `curl -k https://<bridge>:8443/healthz`.
 1. Is the command in the log? `MQTT command on oxymatic/set/mode: 'auto'`. If not, the
    command never reached the bridge — check the select's state, which may equal the
    requested option (HA publishes nothing then), or the topic.
@@ -268,6 +271,41 @@ until then the document mirror covers program/mode (not the pH/temp setpoints).
    except at boot.
 4. `auto` + FLOW DETECTION after a program write is a failure; `off` + FLOW DETECTION is
    normal.
+
+---
+
+## Liveness and a silent MQTT death
+
+The bridge once stayed up for two days with a dead MQTT session: paho's network thread
+had died, `is_connected()` still answered **True** (nothing drains the socket, so
+`publish()` buffers forever and returns success), every Home Assistant entity kept its
+last value, and HA commands landed on the broker with no subscriber. The log looked
+healthy throughout, because the HTTP side kept answering the controller.
+
+Four things now make that state visible and self-healing:
+
+| Mechanism | What it does |
+|---|---|
+| `mqtt_connected()` | requires `is_connected()` **and** a live paho thread — the only honest test |
+| `mqtt_ok()` | every publish goes through it; a dropped message is logged (once a minute) instead of vanishing |
+| watchdog thread (`MQTT_WATCHDOG_SECONDS`, default 30 s) | rebuilds the client when the thread is gone; leaves a live loop to paho's own backoff and rebuilds it after `REBUILD_AFTER_TICKS` |
+| availability topic + last will (`<DEVICE_ID>/bridge/availability`) | HA shows the entities as **unavailable** instead of serving stale numbers |
+
+Callbacks (`on_connect`, `on_message`) are wrapped: a raise inside them used to kill the
+loop thread, which is what started the outage, so it is now logged and contained.
+
+`GET /healthz` answers `{"mqtt": …, "uplink_age_s": …, "controller_silent": …}`:
+
+- `/healthz` → 200 when the bridge can publish. This is a **liveness** question; the
+  kubernetes probe restarts the pod after ~5 minutes of a dead link.
+- `/healthz?require=uplink` → 200 only when the controller has spoken recently. Use it
+  as a **diagnostic**, never as a readiness probe: the Service exists to serve the
+  controller's own uplink, so a NotReady pod would remove the only endpoint the device
+  can reach and the condition could never clear.
+
+The client is started with `connect_async()` + `loop_start()` (not `connect()`), so a
+broker that is not up yet — a node reboot starts both pods within a second — can no
+longer leave the bridge running but never connected.
 
 ---
 
@@ -289,6 +327,9 @@ Set the following environment variables:
 | `KEY_FILE` | Path to TLS private key | `/certs/tls.key` |
 | `OX_TEMPLATE` | Path to the document template used by the write path | `oxymatic_template.json` next to `bridge.py` |
 | `REFRESH_SECONDS` | How often the mode/program sensors are republished even when unchanged | `300` |
+| `MQTT_WATCHDOG_SECONDS` | How often the watchdog checks the MQTT link | `30` |
+| `REBUILD_AFTER_TICKS` | Watchdog ticks a live-but-disconnected client gets before the whole client is rebuilt | `20` |
+| `UPLINK_STALE_SECONDS` | Age at which the controller counts as silent (readiness + a warning) | `180` |
 
 Experiment switches, for reverse-engineering without a rebuild — all off by default:
 
