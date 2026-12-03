@@ -19,7 +19,7 @@ spec:
       containers:
         - name: bridge
           image: ghcr.io/nikoraes/hydrover-oxymatic-local-bridge:latest
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
           env:
             - name: DEVICE_ID
               value: oxymatic
@@ -44,6 +44,22 @@ spec:
           ports:
             - containerPort: 8443
               name: https
+          # Liveness only. It asks "is this bridge able to publish?", which is
+          # the only thing a restart can fix. Deliberately NOT a readiness probe
+          # on ?require=uplink: the Service exists to serve the controller's own
+          # uplink, so marking the pod NotReady would remove the only endpoint
+          # the device can reach and the condition could never clear.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+            # ~5 minutes of a dead MQTT link before the kubelet intervenes; the
+            # in-process watchdog normally heals it in well under a minute.
+            failureThreshold: 10
           resources:
             requests:
               cpu: 20m
